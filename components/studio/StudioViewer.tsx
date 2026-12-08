@@ -21,6 +21,14 @@ function readLink() {
 }
 const fileName = (title: string) => (title.replace(/[^\p{L}\p{N}\s.-]+/gu, '').trim().replace(/\s+/g, '-').slice(0, 90) || 'Loadline-document') + '.pdf';
 
+function Chevron({ direction }: { direction: 'left' | 'right' }) {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={direction === 'left' ? 'm15 18-6-6 6-6' : 'm9 18 6-6-6-6'} />
+    </svg>
+  );
+}
+
 export default function StudioViewer() {
   const [doc, setDoc] = useState<Doc | null>(null);
   const [problem, setProblem] = useState('');
@@ -158,9 +166,9 @@ export default function StudioViewer() {
         <nav className="studio-room-bar" aria-label="Document controls">
           {doc.pages > 1 && (
             <div className="studio-room-pill">
-              <button type="button" aria-label="Previous page" disabled={page <= 1} onClick={() => turn(page - 1)}>←</button>
+              <button type="button" aria-label="Previous page" disabled={page <= 1} onClick={() => turn(page - 1)}><Chevron direction="left" /></button>
               <span>{page} of {doc.pages}</span>
-              <button type="button" aria-label="Next page" disabled={page >= doc.pages} onClick={() => turn(page + 1)}>→</button>
+              <button type="button" aria-label="Next page" disabled={page >= doc.pages} onClick={() => turn(page + 1)}><Chevron direction="right" /></button>
             </div>
           )}
           <button type="button" className="studio-room-round" aria-pressed={annotating} aria-label={annotating ? 'Stop annotating' : 'Annotate'}
