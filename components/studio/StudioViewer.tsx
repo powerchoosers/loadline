@@ -1,25 +1,27 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { burst, cursor } from './marks';
 
-// A shared Studio document, on its own: read it page by page, pin notes on it, download it. The key to the one PDF
-// arrives after # in the link (written by the desktop app's studio-link.ts), so it never reaches this server.
+// A shared Studio document: read it page by page, comment on any part of it, see the team's comments, download it.
+// The key after # in the link is the whole permission; the desktop app's studio-share function checks it every time.
 
-const STORAGE = 'https://utpmvqdmwelnopcdyfpd.supabase.co/storage/v1/object/sign/workspace-artifacts/';
-const filePath = /^[0-9a-f-]{36}\/[0-9a-f-]{36}\/document\.pdf$/i;
-const tokenShape = /^[\w-]+\.[\w-]+\.[\w-]+$/;
+const API = 'https://utpmvqdmwelnopcdyfpd.supabase.co/functions/v1/studio-share';
+const PAGE_W = 816;
+const PAGE_H = 1056;
 
-type Note = { id: string; page: number; x: number; y: number; text: string };
-type Doc = { title: string; url: string; pages: number; pdf: any }; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Anchor = { page: number; left: number; top: number; width: number; height: number; quote: string };
+type Comment = { id: string; parentId: string | null; author: string; team: boolean; body: string; anchor: Anchor | null; resolved: boolean; at: string };
+type Doc = { title: string; pages: number; html: string; download: string };
+type Box = { left: number; top: number; width: number; height: number };
 
-function readLink() {
-  const key = new URLSearchParams(location.hash.slice(1));
-  const file = key.get('f') || '';
-  const token = key.get('t') || '';
-  if (!filePath.test(file) || !tokenShape.test(token)) return null;
-  return { url: `${STORAGE}${file}?token=${token}`, title: (key.get('n') || 'Shared document').slice(0, 200), id: file.split('/')[1] };
+async function call(key: string, body: Record<string, unknown>) {
+  const response = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, ...body }) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'That did not work. Try again.');
+  return data;
 }
-const fileName = (title: string) => (title.replace(/[^\p{L}\p{N}\s.-]+/gu, '').trim().replace(/\s+/g, '-').slice(0, 90) || 'Loadline-document') + '.pdf';
+const when = (value: string) => new Date(value).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 function Chevron({ direction }: { direction: 'left' | 'right' }) {
   return (
@@ -30,133 +32,167 @@ function Chevron({ direction }: { direction: 'left' | 'right' }) {
 }
 
 export default function StudioViewer() {
+  const [key, setKey] = useState('');
   const [doc, setDoc] = useState<Doc | null>(null);
+  const [comments, setComments] = useState<Comment[]>([]);
   const [problem, setProblem] = useState('');
   const [page, setPage] = useState(1);
-  const [width, setWidth] = useState(0);
+  const [scale, setScale] = useState(0);
   const [annotating, setAnnotating] = useState(false);
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [open, setOpen] = useState<Note | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [hover, setHover] = useState<Box | null>(null);
+  const [draft, setDraft] = useState<Anchor | null>(null);
+  const [openId, setOpenId] = useState('');
+  const [name, setName] = useState('');
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const stage = useRef<HTMLDivElement>(null);
-  const sheet = useRef<HTMLDivElement>(null);
-  const storeKey = useRef('');
+  const lastHover = useRef<Box | null>(null);
+  if (hover) lastHover.current = hover;
 
   useEffect(() => {
-    let live = true;
-    const link = readLink();
-    if (!link) { setProblem('This link is incomplete. Ask the person who sent it to share it again.'); return; }
-    storeKey.current = `studio-notes:${link.id}`;
-    try { setNotes(JSON.parse(localStorage.getItem(storeKey.current) || '[]')); } catch { /* private mode */ }
-    (async () => {
-      const response = await fetch(link.url);
-      if (!response.ok) throw new Error('This link has expired or the document was removed. Ask for a new one.');
-      const data = new Uint8Array(await response.arrayBuffer());
-      const source = '/vendor/pdfjs/pdf.min.mjs';
-      const pdfjs = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ source);
-      pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
-      const blobUrl = URL.createObjectURL(new Blob([data.slice()], { type: 'application/pdf' }));
-      const pdf = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
-      if (!live) return;
-      document.title = link.title;
-      setDoc({ title: link.title, url: blobUrl, pages: pdf.numPages, pdf });
-    })().catch(cause => { if (live) setProblem(cause instanceof Error && cause.message.startsWith('This link') ? cause.message : 'The document could not be opened. Try the link again.'); });
-    return () => { live = false; };
+    const found = new URLSearchParams(location.hash.slice(1)).get('k') || '';
+    try { setName(localStorage.getItem('studio-name') || ''); } catch { /* private mode */ }
+    if (!found) { setProblem('This link is incomplete. Ask the person who sent it to share it again.'); return; }
+    setKey(found);
+    call(found, { action: 'open' }).then(data => {
+      document.title = data.title;
+      setDoc({ title: data.title, pages: data.pages, html: data.html, download: data.download });
+      setComments(data.comments);
+    }).catch(cause => setProblem(cause.message));
   }, []);
+
+  // New comments from the team (and from others with the link) appear while the page is open.
+  useEffect(() => {
+    if (!key || !doc) return;
+    const read = () => { if (!document.hidden) call(key, { action: 'comments' }).then(data => setComments(data.comments)).catch(() => {}); };
+    const timer = setInterval(read, 4000);
+    document.addEventListener('visibilitychange', read);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', read); };
+  }, [key, doc]);
 
   useLayoutEffect(() => {
     const element = stage.current;
     if (!element) return;
-    const observer = new ResizeObserver(() => setWidth(Math.round(element.clientWidth)));
+    const observer = new ResizeObserver(() => setScale(element.clientWidth / PAGE_W));
     observer.observe(element);
     return () => observer.disconnect();
   }, [doc]);
 
-  // The next page is drawn off screen, then fades in over the one showing.
-  useEffect(() => {
-    if (!doc || !width) return;
-    let live = true;
-    (async () => {
-      const source = await doc.pdf.getPage(page);
-      const base = source.getViewport({ scale: 1 });
-      const viewport = source.getViewport({ scale: (width / base.width) * Math.min(window.devicePixelRatio || 1, 2) });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.ceil(viewport.width);
-      canvas.height = Math.ceil(viewport.height);
-      canvas.setAttribute('aria-label', `Page ${page} of ${doc.pages}`);
-      await source.render({ canvasContext: canvas.getContext('2d'), canvas, viewport }).promise;
-      const host = sheet.current;
-      if (!live || !host) return;
-      host.style.aspectRatio = `${base.width} / ${base.height}`;
-      host.appendChild(canvas);
-      while (host.children.length > 2) host.firstElementChild?.remove();
-      canvas.addEventListener('animationend', () => { while (host.children.length > 1) host.firstElementChild?.remove(); }, { once: true });
-    })();
-    return () => { live = false; };
-  }, [doc, page, width]);
-
-  const save = useCallback((next: Note[]) => {
-    setNotes(next);
-    try { localStorage.setItem(storeKey.current, JSON.stringify(next)); } catch { /* private mode */ }
-  }, []);
-  const turn = (next: number) => { setOpen(null); setPage(next); window.scrollTo({ top: 0, behavior: 'smooth' }); };
-  const place = (event: MouseEvent<HTMLDivElement>) => {
-    if (!annotating || open) return;
-    const box = event.currentTarget.getBoundingClientRect();
-    setOpen({ id: crypto.randomUUID(), page, x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height, text: '' });
-  };
-  const finish = (text: string) => {
-    if (!open) return;
-    const rest = notes.filter(note => note.id !== open.id);
-    save(text.trim() ? [...rest, { ...open, text: text.trim().slice(0, 2000) }] : rest);
-    setOpen(null);
-  };
-  const copyNotes = async () => {
-    const lines = [...notes].sort((a, b) => a.page - b.page).map((note, index) => `${index + 1}. Page ${note.page}: ${note.text}`);
-    try { await navigator.clipboard.writeText(`Notes on “${doc?.title}”\n${lines.join('\n')}`); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { /* blocked */ }
-  };
+  const close = useCallback(() => { setDraft(null); setOpenId(''); setText(''); setError(''); }, []);
+  const turn = (next: number) => { close(); setHover(null); lastHover.current = null; setPage(next); window.scrollTo({ top: 0, behavior: 'smooth' }); };
 
   useEffect(() => {
-    const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setOpen(null); setAnnotating(false); }
-      if ((event.target as HTMLElement).closest('textarea')) return;
+    const press = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { if (draft || openId) close(); else setAnnotating(false); }
+      if ((event.target as HTMLElement).closest('textarea, input')) return;
       if (event.key === 'ArrowRight' && doc && page < doc.pages) turn(page + 1);
       if (event.key === 'ArrowLeft' && page > 1) turn(page - 1);
     };
-    window.addEventListener('keydown', key);
-    return () => window.removeEventListener('keydown', key);
-  }, [doc, page]);
+    window.addEventListener('keydown', press);
+    return () => window.removeEventListener('keydown', press);
+  });
+
+  const place = (box: Box) => {
+    const top = box.top - PAGE_H * (page - 1);
+    const corner = (on: boolean) => (on ? '10px' : '4px');
+    const l = box.left <= 1, r = box.left + box.width >= PAGE_W - 1, t = top <= 1, b = top + box.height >= PAGE_H - 1;
+    return { left: box.left * scale, top: top * scale, width: box.width * scale, height: box.height * scale, borderRadius: `${corner(t && l)} ${corner(t && r)} ${corner(b && r)} ${corner(b && l)}` };
+  };
+  const find = (event: MouseEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const frame = stage.current?.querySelector<HTMLIFrameElement>('.is-active iframe');
+    const hit = frame?.contentDocument?.elementFromPoint((event.clientX - bounds.left) / scale, (event.clientY - bounds.top) / scale + PAGE_H * (page - 1));
+    if (!hit || hit.matches('html,body,.pdf-page,.pdf-page-inner,.pdf-body')) return null;
+    const element = hit.closest('svg') ?? hit;
+    const rect = element.getBoundingClientRect();
+    return { element, box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } };
+  };
+  const pick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!annotating || event.target !== event.currentTarget) return;
+    if (draft || openId) { close(); return; }
+    const found = find(event);
+    if (!found) return;
+    burst(event.clientX, event.clientY);
+    const words = (found.element.textContent || '').replace(/\s+/g, ' ').trim();
+    setHover(null);
+    setDraft({ page, ...found.box, quote: words ? words.slice(0, 600) : found.element.matches('img') ? 'Image' : 'Graphic' });
+  };
+
+  const send = async (parentId?: string) => {
+    if (!text.trim() || !name.trim() || busy) return;
+    setBusy(true); setError('');
+    try {
+      const data = await call(key, { action: 'comment', name: name.trim(), body: text.trim(), parentId, anchor: parentId ? undefined : draft });
+      setComments(data.comments);
+      try { localStorage.setItem('studio-name', name.trim()); } catch { /* private mode */ }
+      setText('');
+      if (!parentId) setDraft(null);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'That did not work.'); }
+    finally { setBusy(false); }
+  };
 
   if (problem) return <div className="studio-room is-message"><p role="alert">{problem}</p></div>;
-  const shown = notes.filter(note => note.page === page && note.id !== open?.id);
+
+  const pins = comments.filter(item => !item.parentId && item.anchor && !item.resolved);
+  const open = pins.find(item => item.id === openId);
+  const chosen = draft ?? open?.anchor ?? null;
+  const chosenPlace = chosen && scale ? place(chosen) : null;
+  const composer = (parentId?: string) => (
+    <form className="studio-room-compose" onSubmit={event => { event.preventDefault(); void send(parentId); }}>
+      <input value={name} onChange={event => setName(event.target.value)} placeholder="Your name" aria-label="Your name" maxLength={80} />
+      <div>
+        <textarea autoFocus rows={1} value={text} onChange={event => setText(event.target.value)} placeholder={parentId ? 'Reply…' : 'Add a comment…'} aria-label={parentId ? 'Reply' : 'Comment'} maxLength={4000}
+          onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send(parentId); } }} />
+        <button type="submit" aria-label="Save comment" disabled={busy || !text.trim() || !name.trim()}>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+        </button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </form>
+  );
 
   return (
     <div className="studio-room">
       <header className="studio-room-head">
         <h1>{doc?.title || 'Opening document…'}</h1>
-        {doc && <a className="studio-room-download" href={doc.url} download={fileName(doc.title)}>Download PDF</a>}
+        {doc?.download && <a className="studio-room-download" href={doc.download}>Download PDF</a>}
       </header>
 
-      <div className={`studio-room-stage${annotating ? ' is-annotating' : ''}`} ref={stage}>
-        <div className="studio-room-sheet" ref={sheet} />
+      <div className="studio-room-stage" ref={stage} style={{ height: scale ? PAGE_H * scale : undefined }}>
+        {doc && scale > 0 && Array.from({ length: doc.pages }, (_, index) => (
+          <div key={index} className={`studio-room-sheet${index + 1 === page ? ' is-active' : ''}`} aria-hidden={index + 1 !== page}>
+            <iframe title={`Page ${index + 1}`} sandbox="allow-same-origin" scrolling="no" srcDoc={doc.html} tabIndex={-1}
+              style={{ width: PAGE_W, height: PAGE_H * doc.pages, marginTop: -PAGE_H * index, zoom: scale }} />
+          </div>
+        ))}
         {doc && (
-          <div className="studio-room-layer" onClick={place}>
-            {shown.map((note, index) => (
-              <button key={note.id} type="button" className="studio-room-pin" style={{ left: `${note.x * 100}%`, top: `${note.y * 100}%` }}
-                aria-label={`Note: ${note.text}`} onClick={event => { event.stopPropagation(); setOpen(note); }}>{index + 1}</button>
+          <div className={`studio-room-layer${annotating ? ' is-annotating' : ''}`} style={annotating ? { cursor } : undefined}
+            onPointerMove={event => { if (annotating && !chosen) setHover(find(event)?.box ?? null); }} onPointerLeave={() => setHover(null)} onClick={pick}>
+            {annotating && !chosen && lastHover.current && <span className={`studio-room-box is-hover${hover ? '' : ' is-away'}`} style={place(lastHover.current)} />}
+            {chosenPlace && <span className="studio-room-box" style={chosenPlace} />}
+            {pins.filter(pin => pin.anchor!.page === page).map(pin => (
+              <button key={pin.id} type="button" className="studio-room-pin" style={{ left: place(pin.anchor!).left, top: place(pin.anchor!).top }}
+                aria-label={`Comment ${pins.indexOf(pin) + 1} by ${pin.author}`} onClick={event => { event.stopPropagation(); setDraft(null); setText(''); setOpenId(pin.id); }}>
+                {pins.indexOf(pin) + 1}
+              </button>
             ))}
-            {open && open.page === page && (
-              <form className="studio-room-note" style={{ left: `${Math.min(open.x, 0.62) * 100}%`, top: `${open.y * 100}%` }}
-                onClick={event => event.stopPropagation()}
-                onSubmit={event => { event.preventDefault(); finish(new FormData(event.currentTarget).get('text') as string); }}>
-                <textarea name="text" autoFocus rows={2} placeholder="Add a comment…" defaultValue={open.text} aria-label="Comment"
-                  onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
-                <div>
-                  {notes.some(note => note.id === open.id) && <button type="button" onClick={() => finish('')}>Delete</button>}
-                  <button type="button" onClick={() => setOpen(null)}>Cancel</button>
-                  <button type="submit" className="is-save">Save</button>
-                </div>
-              </form>
+            {chosenPlace && (
+              <div className="studio-room-pop" onClick={event => event.stopPropagation()}
+                style={{ left: Math.max(0, Math.min(chosenPlace.left, PAGE_W * scale - 320)), top: chosenPlace.top + chosenPlace.height + 10 > PAGE_H * scale - 180 ? Math.max(8, chosenPlace.top - 190) : chosenPlace.top + chosenPlace.height + 10 }}>
+                <button type="button" className="studio-room-close" aria-label="Close" onClick={close}>✕</button>
+                {open && (
+                  <ul>
+                    {[open, ...comments.filter(item => item.parentId === open.id)].map(item => (
+                      <li key={item.id}>
+                        <span aria-hidden="true">{item.author.trim().charAt(0).toUpperCase()}</span>
+                        <div><p><strong>{item.author}</strong><small>{when(item.at)}</small></p><p>{item.body}</p></div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {composer(open?.id)}
+              </div>
             )}
           </div>
         )}
@@ -172,7 +208,7 @@ export default function StudioViewer() {
             </div>
           )}
           <button type="button" className="studio-room-round" aria-pressed={annotating} aria-label={annotating ? 'Stop annotating' : 'Annotate'}
-            title={annotating ? 'Stop annotating (Esc)' : 'Annotate'} onClick={() => { setAnnotating(on => !on); setOpen(null); }}>
+            title={annotating ? 'Stop annotating (Esc)' : 'Annotate'} onClick={() => { setAnnotating(on => !on); close(); setHover(null); lastHover.current = null; }}>
             {annotating ? <span aria-hidden="true">✕</span> : (
               <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M14 4.1 12 6M5.1 8l-2.9-.8M6 12l-1.9 2M7.2 2.2 8 5.1" />
@@ -180,14 +216,9 @@ export default function StudioViewer() {
               </svg>
             )}
           </button>
-          {notes.length > 0 && (
-            <button type="button" className="studio-room-pill is-button" onClick={() => void copyNotes()}>
-              {copied ? 'Copied' : `Copy notes (${notes.length})`}
-            </button>
-          )}
         </nav>
       )}
-      {annotating && <p className="studio-room-hint">Click the page to comment. Your notes stay in this browser; copy them to send them back.</p>}
+      {annotating && <p className="studio-room-hint">Click any part of the page to comment. Everyone with this link can see the comments.</p>}
     </div>
   );
 }
