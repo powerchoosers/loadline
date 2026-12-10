@@ -143,8 +143,11 @@ export async function listReleases(): Promise<Release[]> {
   }
 }
 
+/** The small branded Loadline Setup window. It downloads the full installer above and opens Loadline. Attached to every release. */
+export const SETUP_HREF = `${RELEASES}/latest/download/Loadline-Installer.exe`;
+
 export function downloadAction(release: Release | null) {
   return release
-    ? { href: release.href, label: 'Download for Windows', note: `Version ${release.version}, ${release.sizeMb} MB installer` }
+    ? { href: SETUP_HREF, label: 'Download for Windows', note: `Version ${release.version}, ${release.sizeMb} MB installer` }
     : { href: RELEASES, label: 'Get the latest release', note: 'Opens the Loadline AI releases page' };
 }

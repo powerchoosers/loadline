@@ -9,8 +9,8 @@ export const metadata: Metadata = {
 };
 
 const install = [
-  'Download the installer and open it.',
-  'Follow the setup steps. Loadline AI opens when it finishes.',
+  'Download Loadline Setup and open it.',
+  'It gets the latest Loadline AI, installs it for your account and opens it when it finishes. No steps to click through.',
   'Sign in, or create your workspace.',
 ];
 
@@ -42,9 +42,9 @@ export default async function DownloadPage() {
             <dl>
               <div><dt>Version</dt><dd>{release.version}</dd></div>
               <div><dt>Published</dt><dd>{release.published}</dd></div>
-              <div><dt>Installer size</dt><dd>{release.sizeMb} MB</dd></div>
+              <div><dt>App download</dt><dd>{release.sizeMb} MB</dd></div>
               <div><dt>Platform</dt><dd>Windows, 64-bit</dd></div>
-              <div><dt>File</dt><dd>Loadline-AI-Setup-{release.version}.exe</dd></div>
+              <div><dt>File</dt><dd>Loadline-Installer.exe</dd></div>
             </dl>
           ) : (
             <p>The latest release could not be confirmed just now. You can still get the installer from the releases page.</p>
